@@ -37,10 +37,6 @@ pub trait Transport: Send {
     fn send(&mut self, ep: Ep, data: &[u8]) -> Result<()>;
     /// Receive exactly `len` bytes on `ep` (IN).
     fn recv(&mut self, ep: Ep, len: usize) -> Result<Vec<u8>>;
-    /// Receive one command reply of up to `max` bytes with the normal deadline.
-    fn recv_upto(&mut self, ep: Ep, max: usize) -> Result<Vec<u8>> {
-        self.recv(ep, max)
-    }
     /// Receive with an extended deadline, for the few commands the device
     /// answers only once a chip operation has finished (erase, chiefly).
     ///
@@ -117,15 +113,6 @@ impl<'t> Pending<'t> {
             self.tx.recv_slow(self.ep, self.len)
         } else {
             self.tx.recv(self.ep, self.len)
-        }
-    }
-
-    /// Read one response whose actual length is chosen by the device.
-    pub fn read_upto(self) -> Result<Vec<u8>> {
-        if self.slow {
-            self.tx.recv_slow_upto(self.ep, self.len)
-        } else {
-            self.tx.recv_upto(self.ep, self.len)
         }
     }
     /// Drain and discard the response (still required — the device must be read).

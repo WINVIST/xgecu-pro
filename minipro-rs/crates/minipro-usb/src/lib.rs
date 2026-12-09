@@ -263,14 +263,9 @@ impl UsbTransport {
         Ok(())
     }
 
-    /// Read one USB transfer, optionally allowing a short command reply.
-    fn recv_within(
-        &mut self,
-        ep: Ep,
-        len: usize,
-        timeout: Duration,
-        exact: bool,
-    ) -> Result<Vec<u8>> {
+    /// Shared body of [`Transport::recv`] / [`Transport::recv_slow`]; the only
+    /// difference between them is the deadline.
+    fn recv_within(&mut self, ep: Ep, len: usize, timeout: Duration) -> Result<Vec<u8>> {
         tracing::trace!(ep = format_args!("{:02x}", ep.0), len, "usb in");
         if len == 0 {
             return Ok(Vec::new());
@@ -284,14 +279,14 @@ impl UsbTransport {
         completion
             .status
             .map_err(|e| Error::Usb(format!("bulk IN 0x{:02x}: {e}", ep.0)))?;
-        if exact && completion.actual_len < len {
+        if completion.actual_len < len {
             return Err(Error::Usb(format!(
                 "bulk IN 0x{:02x}: short read {}/{len}",
                 ep.0, completion.actual_len
             )));
         }
         let mut data = completion.buffer.into_vec();
-        data.truncate(completion.actual_len.min(len));
+        data.truncate(len);
         Ok(data)
     }
 }
@@ -322,21 +317,29 @@ impl Transport for UsbTransport {
     }
 
     fn recv(&mut self, ep: Ep, len: usize) -> Result<Vec<u8>> {
-        self.recv_within(ep, len, SHORT_TIMEOUT, true)
-    }
-
-    fn recv_upto(&mut self, ep: Ep, len: usize) -> Result<Vec<u8>> {
-        self.recv_within(ep, len, SHORT_TIMEOUT, false)
+        self.recv_within(ep, len, SHORT_TIMEOUT)
     }
 
     fn recv_slow(&mut self, ep: Ep, len: usize) -> Result<Vec<u8>> {
-        self.recv_within(ep, len, SLOW_READ_TIMEOUT, true)
+        self.recv_within(ep, len, SLOW_READ_TIMEOUT)
     }
 
     fn recv_slow_upto(&mut self, ep: Ep, max: usize) -> Result<Vec<u8>> {
         // One transfer, the long deadline, and the device chooses the length —
         // the libusb semantics the reference relies on for erase replies.
-        self.recv_within(ep, max, SLOW_READ_TIMEOUT, false)
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let endpoint = self.in_ep(ep.0)?;
+        let mps = endpoint.max_packet_size();
+        let request = max.div_ceil(mps) * mps;
+        let completion = endpoint.transfer_blocking(Buffer::new(request), SLOW_READ_TIMEOUT);
+        completion
+            .status
+            .map_err(|e| Error::Usb(format!("bulk IN 0x{:02x}: {e}", ep.0)))?;
+        let mut data = completion.buffer.into_vec();
+        data.truncate(completion.actual_len.min(max));
+        Ok(data)
     }
 
     fn link_speed(&self) -> LinkSpeed {
