@@ -147,9 +147,10 @@ impl Error {
                 Some("reseat/clean the pins, or --skip-pincheck to read anyway")
             }
             Error::NoDeviceResponse { .. } => Some(
-                "check orientation and clip contact on pin 1 (CS) and pin 8 (VCC); \
-                 in-circuit the board can load the supply and hold the bus, so read the chip \
-                 out of circuit if it keeps not answering",
+                "check chip orientation, socket position and contacts against the datasheet \
+                 and the adapter instructions for the exact package; for clip reads, \
+                 disconnect board power and try the chip in the correct adapter out of circuit \
+                 if it still does not answer",
             ),
             Error::Overcurrent => Some("check chip orientation and socket position, then retry"),
             Error::FirmwareMismatch { .. } => {
