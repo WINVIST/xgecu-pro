@@ -94,6 +94,17 @@ const FPGA_MAGIC: u32 = 0xaa55_ddee;
 const BS_PACKET_SIZE: usize = 0x200;
 const BS_PAYLOAD: usize = BS_PACKET_SIZE - 8; // 504-byte payload per chunk
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitstreamFraming {
+    Padded,
+    Nand,
+    SpiAutodetect,
+}
+
+// The Xgpro T76 V13.21 package targets this firmware. Its extended SPI
+// autodetect sequence is independent of the host operating system.
+const XGPRO_V1321_FIRMWARE: FwVersion = FwVersion(0x0112);
+
 // eMMC 0x27 op codes and CMD6 SWITCH partition args.
 const EMMC_OP_SWITCH: u8 = 0x46;
 const EMMC_PART_USER: u32 = 0x02b3_0700;
@@ -593,6 +604,15 @@ impl T76 {
     /// target (`RUST_LOG=minipro_proto=trace`, or the CLI's `MINIPRO_TRACE=1`
     /// alias).
     fn cmd(&mut self, pkt: &[u8], resp_len: usize) -> Result<Vec<u8>> {
+        self.cmd_with_reply(pkt, resp_len, false)
+    }
+
+    fn cmd_with_reply(
+        &mut self,
+        pkt: &[u8],
+        resp_len: usize,
+        allow_short: bool,
+    ) -> Result<Vec<u8>> {
         tracing::trace!(
             op = format_args!("{:02x}", pkt[0]),
             sub = format_args!("{:02x}", pkt.get(1).copied().unwrap_or(0)),
@@ -600,7 +620,12 @@ impl T76 {
             want = resp_len,
             "t76 cmd"
         );
-        let r = command(self.tx.as_mut(), EP_MSG_OUT, EP_MSG_IN, pkt, resp_len)?.read();
+        let pending = command(self.tx.as_mut(), EP_MSG_OUT, EP_MSG_IN, pkt, resp_len)?;
+        let r = if allow_short {
+            pending.read_upto()
+        } else {
+            pending.read()
+        };
         match &r {
             Ok(v) => tracing::trace!(
                 got = v.len(),
@@ -676,14 +701,19 @@ impl T76 {
     /// byte for byte: power down (0x24 f0), a 12-byte 0x24 e0 init whose
     /// reply is 0x28 bytes, power up (0x24 f1), and a single pin-detect.
     fn emmc_adapter_init(&mut self) -> Result<()> {
+        self.read_socket_adapter()?;
+        self.pin_detection16()?;
+        Ok(())
+    }
+
+    fn read_socket_adapter(&mut self) -> Result<Vec<u8>> {
         let pwr_down: [u8; 8] = [CMD_FPGA_REG_IO, 0xf0, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00];
         let e0_init: [u8; 12] = [CMD_FPGA_REG_IO, 0xe0, 0x28, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
         let pwr_up: [u8; 8] = [CMD_FPGA_REG_IO, 0xf1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.cmd_24(&pwr_down)?;
-        self.cmd(&e0_init, 0x28)?;
+        let data = self.cmd(&e0_init, 0x28)?;
         self.cmd_24(&pwr_up)?;
-        self.pin_detection16()?;
-        Ok(())
+        Ok(data)
     }
 
     /// Upload the FPGA bitstream for a device (chip algorithm) from
@@ -698,7 +728,11 @@ impl T76 {
         self.write_bitstream_named(
             &algorithm.name.clone(),
             &algorithm.bitstream.clone(),
-            dev.protocol_id == ALG_NAND,
+            if dev.protocol_id == ALG_NAND {
+                BitstreamFraming::Nand
+            } else {
+                BitstreamFraming::Padded
+            },
         )
     }
 
@@ -706,15 +740,14 @@ impl T76 {
     /// [`bs_begin`], a run of [`bs_block`] packets, [`bs_end`] — skipping the
     /// upload if the same algorithm is already resident this session.
     ///
-    /// `finalize_last_block` puts the real byte count of the trailing
-    /// short block into the END packet. Some FPGA configurations (NAND) commit their
-    /// last config word only when END carries that length; a zero there leaves
-    /// the word uncommitted, observable as READID / reads returning all-0xFF.
+    /// NAND packets are padded and END carries the last payload length.
+    /// Xgpro's SPI autodetect upload sends short blocks without padding and
+    /// carries the final block's payload length in END.
     fn write_bitstream_named(
         &mut self,
         name: &str,
         bits: &[u8],
-        finalize_last_block: bool,
+        framing: BitstreamFraming,
     ) -> Result<()> {
         // Reverse-engineering escape hatch. With MINIPRO_KEEP_BITSTREAM set, no
         // bitstream is ever uploaded, so whatever is already configured in the
@@ -744,15 +777,32 @@ impl T76 {
         tracing::debug!(
             algorithm = name,
             bytes = bits.len(),
-            nand_finalize = finalize_last_block,
+            ?framing,
             "uploading FPGA bitstream"
         );
 
         self.cmd_ok(&bs_begin(bits.len()))?;
         for chunk in bits.chunks(BS_PAYLOAD) {
-            self.send(&bs_block(chunk))?; // BLOCK has no reply
+            let packet = bs_block(chunk);
+            let wire_len = if framing == BitstreamFraming::SpiAutodetect {
+                8 + chunk.len()
+            } else {
+                packet.len()
+            };
+            self.send(&packet[..wire_len])?; // BLOCK has no reply
         }
-        let last = finalize_last_block.then(|| last_block_len(bits.len()));
+        let last = match framing {
+            BitstreamFraming::Padded => None,
+            BitstreamFraming::Nand => Some(last_block_len(bits.len())),
+            BitstreamFraming::SpiAutodetect => {
+                let remaining = bits.len() % BS_PAYLOAD;
+                if remaining == 0 {
+                    // The vendor ends an exact multiple with an empty block.
+                    self.send(&bs_block(&[])[..8])?;
+                }
+                Some(remaining)
+            }
+        };
         self.cmd_ok(&bs_end(last))?;
 
         self.uploaded_algo = Some(name.to_string());
@@ -1243,32 +1293,54 @@ impl LogicTest for T76 {
             s.device.logic_vcc,
         );
         let pull = load("TestLgcPull")?;
-        self.write_bitstream_named("TestLgcPull", &pull, false)?;
+        self.write_bitstream_named("TestLgcPull", &pull, BitstreamFraming::Padded)?;
         let first = wire::logic_pass(self.tx.as_mut(), pc, vc, vcc, &s.device.vectors, 0)?;
         let down = load("TestLgcDown")?;
-        self.write_bitstream_named("TestLgcDown", &down, false)?;
+        self.write_bitstream_named("TestLgcDown", &down, BitstreamFraming::Padded)?;
         let second = wire::logic_pass(self.tx.as_mut(), pc, vc, vcc, &s.device.vectors, 1)?;
         Ok(wire::logic_compare(&s.device.vectors, &first, &second))
     }
 }
 
 impl SpiAutodetect for T76 {
-    /// SPI autodetect: upload the `SPI25F*` bitstream,
-    /// then `0x37` (`[8]`=package flag), send 10, recv 16, id = 3 bytes
-    /// big-endian from `[2]`.
+    /// SPI autodetect: upload the package-specific `SPI25F*` bitstream and
+    /// read the JEDEC bytes from offset 2 of the `0x37` reply.
     fn spi_autodetect(&mut self, wide: bool, load: LoadBitstream<'_>) -> Result<u32> {
         let name = if wide { "SPI25F21" } else { "SPI25F11" };
         let bits = load(name)?;
-        self.write_bitstream_named(name, &bits, false)?;
-        let mut msg = [0u8; 10];
+        if self.info.firmware != XGPRO_V1321_FIRMWARE {
+            self.write_bitstream_named(name, &bits, BitstreamFraming::Padded)?;
+            let mut msg = [0u8; 10];
+            msg[0] = CMD_AUTODETECT;
+            msg[8] = u8::from(wide);
+            return spi_jedec_id(&self.cmd(&msg, 16)?);
+        }
+
+        let data = self.read_socket_adapter()?;
+        let adapter = match *data.get(36).ok_or(Error::Protocol)? {
+            // Adapter identifiers accepted by Xgpro's ordinary SPI probe.
+            id @ (1 | 7..=13 | 24..=27) => id,
+            _ => 0,
+        };
+        self.write_bitstream_named(name, &bits, BitstreamFraming::SpiAutodetect)?;
+        let mut msg = [0u8; 12];
         msg[0] = CMD_AUTODETECT;
         msg[8] = u8::from(wide);
-        let resp = self.cmd(&msg, 16)?;
-        if resp.len() < 5 {
-            return Err(Error::Protocol);
+        msg[10] = adapter;
+        let id = spi_jedec_id(&self.cmd_with_reply(&msg, 32, true)?)?;
+        if id != 0 {
+            return Ok(id);
         }
-        Ok((u32::from(resp[2]) << 16) | (u32::from(resp[3]) << 8) | u32::from(resp[4]))
+        msg[11] = 0x18; // Xgpro's alternate probe after an all-zero reply.
+        spi_jedec_id(&self.cmd_with_reply(&msg, 32, true)?)
     }
+}
+
+fn spi_jedec_id(reply: &[u8]) -> Result<u32> {
+    let &[manufacturer, kind, density] = reply.get(2..5).ok_or(Error::Protocol)? else {
+        return Err(Error::Protocol);
+    };
+    Ok(u32::from_be_bytes([0, manufacturer, kind, density]))
 }
 
 impl FuseOps for T76 {
@@ -2017,7 +2089,8 @@ mod tests {
                 continue;
             };
             println!("\n=== {name} ({} bytes) ===", algo.bitstream.len());
-            if let Err(e) = t76.write_bitstream_named(name, &algo.bitstream, true) {
+            if let Err(e) = t76.write_bitstream_named(name, &algo.bitstream, BitstreamFraming::Nand)
+            {
                 println!("  upload failed: {e}");
                 continue;
             }
@@ -2172,6 +2245,97 @@ mod tests {
         assert!(caps.contains(Caps::FUSES) && caps.contains(Caps::PROTECT));
         assert!(caps.contains(Caps::CALIBRATION));
         assert!(caps.contains(Caps::LOGIC) && caps.contains(Caps::AUTODETECT));
+    }
+
+    #[test]
+    fn spi_autodetect_v1321_prepares_adapter_and_retries_zero_id() {
+        let mut adapter = vec![0; 40];
+        adapter[36] = 27;
+        let mut reply = vec![0; 16];
+        reply[2..6].copy_from_slice(&[0xc2, 0x20, 0x1b, 0x04]);
+        let (mut t76, tx) = t76_with(vec![
+            vec![0; 8],
+            adapter,
+            vec![0; 8],
+            vec![0; 8],
+            vec![0; 32],
+            reply,
+            vec![0; 8],
+        ]);
+        t76.info.firmware = XGPRO_V1321_FIRMWARE;
+        let id = t76.spi_autodetect(true, &mut |name| {
+            assert_eq!(name, "SPI25F21");
+            Ok(vec![0xab; 506])
+        });
+        assert_eq!(id.unwrap(), 0xc2201b);
+        drop(t76);
+
+        let sent = tx.sent();
+        let packets: Vec<&[u8]> = sent
+            .iter()
+            .map(|(ep, bytes)| {
+                assert_eq!(*ep, 0x01);
+                bytes.as_slice()
+            })
+            .collect();
+        assert_eq!(packets.len(), 10);
+        assert_eq!(packets[0], &[0x24, 0xf0, 8, 0, 1, 0, 0, 0]);
+        assert_eq!(packets[1], &[0x24, 0xe0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packets[2], &[0x24, 0xf1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packets[3], &[0x26, 0, 0, 2, 0xfa, 1, 0, 0]);
+        assert_eq!(packets[4].len(), 512);
+        assert_eq!(packets[5], &[0x26, 1, 2, 0, 0, 0, 0, 0, 0xab, 0xab]);
+        assert_eq!(packets[6], &[0x26, 2, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(packets[7], &[0x37, 0, 0, 0, 0, 0, 0, 0, 1, 0, 27, 0]);
+        assert_eq!(packets[8], &[0x37, 0, 0, 0, 0, 0, 0, 0, 1, 0, 27, 0x18]);
+        assert_eq!(packets[9], &[0x26, 0xaf, 0, 0, 0xee, 0xdd, 0x55, 0xaa]);
+        assert_eq!(
+            tx.recv_log(),
+            [
+                (0x81, 8),
+                (0x81, 40),
+                (0x81, 8),
+                (0x81, 8),
+                (0x81, 32),
+                (0x81, 32),
+                (0x81, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn spi_autodetect_v1321_narrow_ends_full_bitstream_and_uses_first_id() {
+        let mut reply = vec![0; 32];
+        reply[2..5].copy_from_slice(&[0xef, 0x40, 0x17]);
+        let (mut t76, tx) = t76_with(vec![vec![0; 8], vec![0; 40], vec![0; 8], vec![0; 8], reply]);
+        t76.info.firmware = XGPRO_V1321_FIRMWARE;
+        let id = t76.spi_autodetect(false, &mut |name| {
+            assert_eq!(name, "SPI25F11");
+            Ok(vec![0xab; BS_PAYLOAD])
+        });
+        assert_eq!(id.unwrap(), 0xef4017);
+        let sent = tx.sent();
+        assert_eq!(sent.len(), 8);
+        assert_eq!(sent[5].1, [0x26, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(sent[6].1, [0x26, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(sent[7].1, [0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn spi_autodetect_keeps_legacy_framing_on_other_firmware() {
+        let mut reply = vec![0; 16];
+        reply[2..5].copy_from_slice(&[0xc2, 0x20, 0x1a]);
+        let (mut t76, tx) = t76_with(vec![vec![0; 8], vec![0; 8], reply]);
+        t76.info.firmware = FwVersion(0x0111);
+        assert_eq!(
+            t76.spi_autodetect(true, &mut |_| Ok(vec![0xaa])).unwrap(),
+            0xc2201a
+        );
+        let sent = tx.sent();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[1].1.len(), 512);
+        assert_eq!(sent[2].1, [0x26, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(sent[3].1, [0x37, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
     }
 
     #[test]
