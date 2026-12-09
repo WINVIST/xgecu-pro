@@ -3,6 +3,15 @@ import XCTest
 @testable import XGecuBufferCore
 
 final class ChipPolicyTests: XCTestCase {
+    func testMacronixProbeRequiresExpectedThreeByteID() {
+        XCTAssertEqual(MacronixSOIC16Probe.matchedID(in: ["id": "c2201b", "bytes": 3]), "C2201B")
+        for id in ["000000", "ffffff", "c2201a", "malformed"] {
+            XCTAssertNil(MacronixSOIC16Probe.matchedID(in: ["id": id, "bytes": 3]), id)
+        }
+        XCTAssertNil(MacronixSOIC16Probe.matchedID(in: ["id": "c2201b", "bytes": 4]))
+        XCTAssertNil(MacronixSOIC16Probe.matchedID(in: ["id": "c2201b"]))
+    }
+
     private func details(_ name: String, bytes: Int = 1024, id: String? = "C2201B",
                          erasable: Bool = true) -> [String: Any] {
         var result: [String: Any] = [

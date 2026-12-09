@@ -154,9 +154,10 @@ final class AppModel: ObservableObject {
         if usbDiagnosticProfile == "device-u1-u2-disabled" {
             arguments.append("--disable-device-u1-u2")
         }
-        perform(arguments, failure: { [weak self] message in
-            self?.finishUSBDiagnostic(["ok": false, "op": "usb-diagnose", "report": [
-                "profile": profile, "passed": false, "error": message,
+        perform(arguments, failure: { [weak self] error in
+            guard let self else { return }
+            self.finishUSBDiagnostic(["ok": false, "op": "usb-diagnose", "report": [
+                "profile": profile, "passed": false, "error": self.englishErrorDetails(error),
             ]], connection: connection, description: description)
         }) { [weak self] result in
             self?.finishUSBDiagnostic(result, connection: connection, description: description)
@@ -263,8 +264,12 @@ final class AppModel: ObservableObject {
         query = ""
         selectedChip = ""
         chipDetails = nil
+        setupStatus = nil
         hits = []
-        perform(["autodetect", "--wide"]) { [weak self] result in
+        perform(["autodetect", "--wide"], failure: { [weak self] error in
+            guard (error as? MiniProFailure)?.code == "no_device_response" else { return }
+            self?.offerMacronixSOIC16Probe()
+        }) { [weak self] result in
             guard let self else { return }
             let id = result["id"] as? String ?? ""
             guard id.count == 6, id.allSatisfy({ $0.isHexDigit }) else {
@@ -282,6 +287,34 @@ final class AppModel: ObservableObject {
             } else {
                 self.status = "Detected JEDEC ID 0x\(id.uppercased()). \(total) possible SOIC16 entries. Select the exact chip marking before an operation."
             }
+        }
+    }
+
+    private func offerMacronixSOIC16Probe() {
+        let alert = NSAlert()
+        alert.messageText = "Check a 3.3 V MX66L1G45G?"
+        alert.informativeText = "The general SOIC16 probe received no JEDEC ID. Confirm that the chip is marked MX66L1G45G and correctly seated in an adapter for this 300 mil SOIC16 part."
+        alert.addButton(withTitle: "Check MX66L1G45G ID")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].keyEquivalent = ""
+        alert.buttons[1].keyEquivalent = "\r"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let profile = MacronixSOIC16Probe.profile
+        appendLog("Retrying identification using \(profile).")
+        perform(["detect", "--like", profile]) { [weak self] result in
+            guard let self else { return }
+            guard let id = MacronixSOIC16Probe.matchedID(in: result) else {
+                let observed = (result["id"] as? String)?.uppercased() ?? "unavailable"
+                let message = "MX66L1G45G ID check returned \(observed); expected \(MacronixSOIC16Probe.expectedID)."
+                self.status = "Error: \(message)"
+                self.appendLog(message)
+                return
+            }
+            self.hits = [profile]
+            self.hasSearched = true
+            self.appendLog("JEDEC ID 0x\(id) confirmed using \(profile).")
+            self.selectChip(profile, detectedJEDECID: id)
         }
     }
 
@@ -764,7 +797,7 @@ final class AppModel: ObservableObject {
 
     private func perform(_ arguments: [String], databasePath selectedDatabase: String? = nil,
                          cleanup: (() -> Void)? = nil,
-                         failure: ((String) -> Void)? = nil,
+                         failure: ((Error) -> Void)? = nil,
                          success: @escaping ([String: Any]) -> Void) {
         guard !busy else { cleanup?(); return }
         let operation = arguments.first ?? "operation"
@@ -833,7 +866,7 @@ final class AppModel: ObservableObject {
                 let message = self.englishErrorDetails(error)
                 self.status = "Error: \(message)"
                 self.appendLog("Failed \(operation) after \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s: \(message)")
-                failure?(message)
+                failure?(error)
             }
         })
     }

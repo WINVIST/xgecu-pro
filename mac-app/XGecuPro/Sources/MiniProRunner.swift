@@ -3,6 +3,13 @@ import Foundation
 struct MiniProFailure: LocalizedError {
     let message: String
     let hint: String?
+    let code: String?
+
+    init(message: String, hint: String?, code: String? = nil) {
+        self.message = message
+        self.hint = hint
+        self.code = code
+    }
 
     var errorDescription: String? {
         hint.map { "\(message)\n\($0)" } ?? message
@@ -104,7 +111,8 @@ final class MiniProRunner {
                 } else {
                     completion(.failure(MiniProFailure(
                         message: result["msg"] as? String ?? "The minipro operation failed.",
-                        hint: result["hint"] as? String
+                        hint: result["hint"] as? String,
+                        code: result["code"] as? String
                     )))
                 }
             }

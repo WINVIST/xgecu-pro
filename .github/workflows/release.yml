@@ -2,7 +2,7 @@ name: Verified release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', 'macos-v*']
 
 permissions:
   contents: read
@@ -10,10 +10,14 @@ permissions:
 jobs:
   macos:
     uses: ./.github/workflows/macos.yml
+    with:
+      runner: ${{ startsWith(github.ref_name, 'macos-v') && 'xcode-27' || 'macos-26' }}
   desktop:
+    if: ${{ !startsWith(github.ref_name, 'macos-v') }}
     uses: ./.github/workflows/desktop.yml
   publish:
     needs: [macos, desktop]
+    if: ${{ !cancelled() && needs.macos.result == 'success' && (needs.desktop.result == 'success' || (startsWith(github.ref_name, 'macos-v') && needs.desktop.result == 'skipped')) }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -23,6 +27,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: ${{ needs.desktop.result == 'success' }}
         with:
           pattern: XGecuPro-*-x64
           path: release-assets
@@ -38,14 +43,24 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          version="${GITHUB_REF_NAME#v}"
-          test "$version" = "$(node -p 'require("./desktop-app/package.json").version')"
-          notes="desktop-app/RELEASE-NOTES-$version.md"
+          version="${GITHUB_REF_NAME#macos-}"
+          version="${version#v}"
+          packages=(XGecuPro-macOS-arm64.zip XGecuPro-macOS-arm64.dmg)
+          title="XGecu Pro $version"
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == macos-v* ]]; then
+            notes="mac-app/RELEASE-NOTES-$version.md"
+            title+=" for macOS"
+            flags+=(--latest)
+          else
+            test "$version" = "$(node -p 'require("./desktop-app/package.json").version')"
+            notes="desktop-app/RELEASE-NOTES-$version.md"
+            packages+=(XGecuPro-Windows-x64-setup.exe XGecuPro-Linux-x64.deb XGecuPro-Linux-x64.AppImage)
+            if [[ "$version" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          fi
           test -s "$notes"
-          for name in XGecuPro-Windows-x64-setup.exe XGecuPro-Linux-x64.deb XGecuPro-Linux-x64.AppImage XGecuPro-macOS-arm64.zip XGecuPro-macOS-arm64.dmg; do
+          for name in "${packages[@]}"; do
             test -s "release-assets/$name"
             (cd release-assets && sha256sum -c "$name.sha256")
           done
-          flags=()
-          if [[ "$version" == *-* ]]; then flags+=(--prerelease --latest=false); fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "XGecu Pro $version" --notes-file "$notes" "${flags[@]}" release-assets/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --notes-file "$notes" "${flags[@]}" release-assets/*

@@ -14,6 +14,10 @@ on:
           - xcode-27
         default: macos-26
   workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: macos-26
 
 permissions:
   contents: read
@@ -89,7 +93,8 @@ jobs:
           app_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
           printf 'App version: %s (build %s)\n' "$app_version" "$app_build"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            numeric_version="${GITHUB_REF_NAME#v}"
+            numeric_version="${GITHUB_REF_NAME#macos-}"
+            numeric_version="${numeric_version#v}"
             test "${numeric_version%%-*}" = "$app_version"
           fi
           test "$(lipo -archs "$app/Contents/MacOS/XGecuPro")" = arm64

@@ -1,5 +1,17 @@
 import Foundation
 
+enum MacronixSOIC16Probe {
+    static let profile = "MX66L1G45G@SOIC16"
+    static let expectedID = "C2201B"
+
+    static func matchedID(in result: [String: Any]) -> String? {
+        guard result["bytes"] as? Int == 3,
+              let id = (result["id"] as? String)?.uppercased(),
+              id == expectedID else { return nil }
+        return id
+    }
+}
+
 struct ChipDetails {
     let name: String
     let package: String
